@@ -65,8 +65,9 @@ export default function DrivePage() {
   async function handleCancel() {
     if (!confirm('Annuler ce trajet ? Aucun score ne sera enregistré.')) return
     setBusy(true)
-    await cancel()
+    const { error } = await cancel()
     setBusy(false)
+    if (error) { toast.error(error); return }
     toast('Trajet annulé.')
   }
 

@@ -10,7 +10,7 @@
  * Persistence : la queue d'events est sauvegardée toutes les 500 ms dans
  * AsyncStorage, donc un crash app ne perd jamais > 3 s d'events détectés.
  */
-import { TripUploads } from '../lib/trip-observations'
+import { TripUploads, TripActionGate, TRIP_ACTION_BUSY } from '../lib/trip-observations'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { TripTrackerRN, type TrackerTick } from '@/lib/trip-tracker'
 import {
@@ -71,6 +71,7 @@ const FLUSH_BATCH_MAX = 50
 
 export function useTrip() {
   const [state, setState] = useState<LiveTripState>(INITIAL)
+  const actionGateRef = useRef(new TripActionGate())
   const uploadsRef = useRef<TripUploads | null>(null)
   const trackerRef = useRef<TripTrackerRN | null>(null)
   const flushTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -110,8 +111,8 @@ export function useTrip() {
       trip_mode?: TripMode
       passengers_count?: number
       with_background?: boolean
-    }): Promise<{ error: string | null }> => {
-      if (state.status === 'active' || state.status === 'paused' || state.status === 'starting') {
+    }): Promise<{ error: string | null }> => actionGateRef.current.run(async () => {
+      if (trackerRef.current || state.status === 'active' || state.status === 'paused' || state.status === 'ending' || state.status === 'starting') {
         return { error: 'Un trajet est déjà en cours.' }
       }
 
@@ -211,18 +212,18 @@ export function useTrip() {
         sensors_active: tracker.areSensorsActive(),
       })
       return { error: null }
-    },
+    }, { error: TRIP_ACTION_BUSY }),
     [state.status, startFlushTimer],
   )
 
   const pause = useCallback(() => {
-    if (state.status !== 'active') return
+    if (actionGateRef.current.busy || state.status !== 'active') return
     trackerRef.current?.pause()
     setState((s) => ({ ...s, status: 'paused' }))
   }, [state.status])
 
   const resume = useCallback(() => {
-    if (state.status !== 'paused') return
+    if (actionGateRef.current.busy || state.status !== 'paused') return
     trackerRef.current?.resume()
     setState((s) => ({ ...s, status: 'active' }))
   }, [state.status])
@@ -232,7 +233,7 @@ export function useTrip() {
     error: string | null
     distance_km: number
     duration_sec: number
-  }> => {
+  }> => actionGateRef.current.run(async () => {
     const tripId = state.trip_id ?? getActiveTrip()
     const tracker = trackerRef.current
     if (!tracker || !tripId) {
@@ -271,9 +272,9 @@ export function useTrip() {
       setState({ ...INITIAL, status: 'error', error: msg })
       return { score: null, error: msg, distance_km: 0, duration_sec: 0 }
     }
-  }, [state.trip_id, stopFlushTimer])
+  }, { score: null, error: TRIP_ACTION_BUSY, distance_km: 0, duration_sec: 0 }), [state.trip_id, stopFlushTimer])
 
-  const cancel = useCallback(async () => {
+  const cancel = useCallback(async (): Promise<{ error: string | null }> => actionGateRef.current.run(async () => {
     const tripId = state.trip_id ?? getActiveTrip()
     const tracker = trackerRef.current
     if (tracker) await tracker.stop()
@@ -287,7 +288,8 @@ export function useTrip() {
     await resetQueue()
     trackerRef.current = null
     setState(INITIAL)
-  }, [state.trip_id, stopFlushTimer])
+    return { error: null }
+  }, { error: TRIP_ACTION_BUSY }), [state.trip_id, stopFlushTimer])
 
   return {
     state,

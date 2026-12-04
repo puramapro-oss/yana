@@ -149,8 +149,9 @@ export default function Drive() {
           onPress: async () => {
             setBusy(true)
             await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
-            await cancel()
+            const { error } = await cancel()
             setBusy(false)
+            if (error) Alert.alert('Annulation impossible', error)
           },
         },
       ],

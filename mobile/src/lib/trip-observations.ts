@@ -232,3 +232,24 @@ export class TripUploads {
     await Promise.all([this.sendingReceipt, this.sendingEvents, this.finishing])
   }
 }
+
+
+// Synchronous admission across same-render callbacks. React state alone is
+// insufficient because callbacks retain the state of their previous render.
+export class TripActionGate {
+  private active = false
+
+  get busy(): boolean { return this.active }
+
+  async run<T>(action: () => Promise<T>, busyResult: T): Promise<T> {
+    if (this.active) return busyResult
+    this.active = true
+    try {
+      return await action()
+    } finally {
+      this.active = false
+    }
+  }
+}
+
+export const TRIP_ACTION_BUSY = 'Une opération sur le trajet est déjà en cours.'

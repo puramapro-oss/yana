@@ -1,6 +1,6 @@
 'use client'
 
-import { TripUploads } from '../../mobile/src/lib/trip-observations'
+import { TripUploads, TripActionGate, TRIP_ACTION_BUSY } from '../../mobile/src/lib/trip-observations'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { TripTracker, type DetectedEvent, type TrackerTick } from '@/lib/tracking'
 import type { LiveTripState, TripMode, TripScoreResult } from '@/types'
@@ -28,6 +28,7 @@ interface StartOpts {
 
 export function useTrip() {
   const [state, setState] = useState<LiveTripState>(INITIAL)
+  const actionGateRef = useRef(new TripActionGate())
   const uploadsRef = useRef<TripUploads | null>(null)
   const trackerRef = useRef<TripTracker | null>(null)
   const flushTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -53,8 +54,8 @@ export function useTrip() {
   }, [stopFlushTimer])
 
   const start = useCallback(
-    async ({ vehicle_id, trip_mode = 'solo', passengers_count = 0 }: StartOpts): Promise<{ error: string | null }> => {
-      if (state.status === 'active' || state.status === 'paused') {
+    async ({ vehicle_id, trip_mode = 'solo', passengers_count = 0 }: StartOpts): Promise<{ error: string | null }> => actionGateRef.current.run(async () => {
+      if (trackerRef.current || state.status === 'active' || state.status === 'paused' || state.status === 'ending') {
         return { error: 'Un trajet est déjà en cours.' }
       }
 
@@ -144,23 +145,23 @@ export function useTrip() {
         started_at: Date.now(),
       })
       return { error: null }
-    },
+    }, { error: TRIP_ACTION_BUSY }),
     [state.status, startFlushTimer],
   )
 
   const pause = useCallback(() => {
-    if (state.status !== 'active') return
+    if (actionGateRef.current.busy || state.status !== 'active') return
     trackerRef.current?.pause()
     setState((s) => ({ ...s, status: 'paused' }))
   }, [state.status])
 
   const resume = useCallback(() => {
-    if (state.status !== 'paused') return
+    if (actionGateRef.current.busy || state.status !== 'paused') return
     trackerRef.current?.resume()
     setState((s) => ({ ...s, status: 'active' }))
   }, [state.status])
 
-  const stop = useCallback(async (): Promise<{ score: TripScoreResult | null; error: string | null }> => {
+  const stop = useCallback(async (): Promise<{ score: TripScoreResult | null; error: string | null }> => actionGateRef.current.run(async () => {
     const tracker = trackerRef.current
     const tripId = state.trip_id
     if (!tracker || !tripId) return { score: null, error: 'Aucun trajet en cours.' }
@@ -194,9 +195,9 @@ export function useTrip() {
       setState(INITIAL)
       return { score: null, error: 'La clôture du trajet n’a pas pu être confirmée.' }
     }
-  }, [state.trip_id, stopFlushTimer])
+  }, { score: null, error: TRIP_ACTION_BUSY }), [state.trip_id, stopFlushTimer])
 
-  const cancel = useCallback(async () => {
+  const cancel = useCallback(async (): Promise<{ error: string | null }> => actionGateRef.current.run(async () => {
     const tracker = trackerRef.current
     const tripId = state.trip_id
     tracker?.stop()
@@ -211,7 +212,8 @@ export function useTrip() {
     }
     trackerRef.current = null
     setState(INITIAL)
-  }, [state.trip_id, stopFlushTimer])
+    return { error: null }
+  }, { error: TRIP_ACTION_BUSY }), [state.trip_id, stopFlushTimer])
 
   return {
     state,

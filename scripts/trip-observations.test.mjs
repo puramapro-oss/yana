@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
-import { TripObservations, TripUploads } from '../mobile/src/lib/trip-observations.ts'
+import { TripObservations, TripUploads, TripActionGate } from '../mobile/src/lib/trip-observations.ts'
 
 const fix = (timestamp, speed, latitude = 47, accuracy = 5) => ({
   timestamp, coords: { speed, accuracy, latitude, longitude: 6 },
@@ -248,4 +248,130 @@ test('a failed in-flight flush remains a failure even if it settles during final
   releaseReceipt()
   assert.equal(await finish, false)
   assert.equal(calls, 1)
+})
+
+
+// Execute the actual hook bodies with deterministic React state/ref and transport
+// boundaries. This tests same-render races without requiring a GPS or a server.
+const hookMocks = {
+  react: `export const useState = initial => globalThis.yanaHookTest.useState(initial);
+    export const useRef = initial => globalThis.yanaHookTest.useRef(initial);
+    export const useCallback = fn => fn; export const useEffect = () => {};`,
+  '@/lib/tracking': `export class TripTracker {
+    async start() { globalThis.yanaHookTest.trackerStarts++ }
+    stop() { globalThis.yanaHookTest.trackerStops++; return globalThis.yanaHookTest.tick }
+    pause() {} resume() {} }`,
+  '@/lib/trip-tracker': `export class TripTrackerRN {
+    async start() { globalThis.yanaHookTest.trackerStarts++ }
+    async stop() { globalThis.yanaHookTest.trackerStops++; return globalThis.yanaHookTest.tick }
+    areSensorsActive() { return false } pause() {} resume() {} }`,
+  '@/lib/trip-api': `export const apiTripStart = opts => globalThis.yanaHookTest.start(opts);
+    export const apiTripEvents = async () => {}; export const apiTripCoverage = async () => {};
+    export const apiTripEnd = opts => globalThis.yanaHookTest.end(opts);
+    export const apiTripCancel = opts => globalThis.yanaHookTest.end({ ...opts, cancel: true });`,
+  '@/lib/event-queue': `export const drain = () => []; export const enqueueEvent = () => {};
+    export const requeue = () => {}; export const restoreQueue = async () => ({ events: [] });
+    export const setActiveTrip = id => { globalThis.yanaHookTest.activeTrip = id };
+    export const getActiveTrip = () => globalThis.yanaHookTest.activeTrip;
+    export const resetQueue = async () => { globalThis.yanaHookTest.activeTrip = null };
+    export const queueSize = () => 0;`,
+  '@/lib/screen-time': `export const isNoPhoneEnabled = async () => false; export const startPhoneUseWatcher = () => () => {};`,
+}
+registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL?.endsWith('/hooks/useTrip.ts') && Object.hasOwn(hookMocks, specifier)) {
+    return { url: 'data:text/javascript,' + encodeURIComponent(hookMocks[specifier]), shortCircuit: true }
+  }
+  return next(specifier, context)
+} })
+const webHook = (await import('../src/hooks/useTrip.ts')).useTrip
+const mobileHook = (await import('../mobile/src/hooks/useTrip.ts')).useTrip
+
+function deferred() {
+  let release
+  const promise = new Promise(resolve => { release = resolve })
+  return { promise, release }
+}
+
+for (const [label, hook] of [['web', webHook], ['Expo', mobileHook]]) {
+  test(label + ' hook serializes starts and terminal actions even in the same render', async (t) => {
+    const startGate = deferred(), endGate = deferred()
+    const ctx = {
+      slots: [], cursor: 0, activeTrip: null, starts: 0, ends: [], trackerStarts: 0, trackerStops: 0,
+      tick: { distance_m: 0, observed_distance_m: 0, duration_sec: 0, max_speed_kmh: 0,
+        coverage: { accepted_fixes: 0, observed_seconds: 0 }, last_position: null },
+      useState(initial) {
+        const i = this.cursor++
+        if (!(i in this.slots)) this.slots[i] = initial
+        return [this.slots[i], value => { this.slots[i] = typeof value === 'function' ? value(this.slots[i]) : value }]
+      },
+      useRef(initial) {
+        const i = this.cursor++
+        if (!(i in this.slots)) this.slots[i] = { current: initial }
+        return this.slots[i]
+      },
+      async start() { this.starts++; await startGate.promise; return { trip_id: 'fixture-trip' } },
+      async end(opts) { this.ends.push(opts); await endGate.promise; return { score: { safety_score: null } } },
+    }
+    globalThis.yanaHookTest = ctx
+    t.mock.method(globalThis, 'setInterval', () => 1)
+    t.mock.method(globalThis, 'clearInterval', () => {})
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+      const body = JSON.parse(opts.body)
+      const result = url.endsWith('/start') ? await ctx.start(body) :
+        url.endsWith('/end') ? await ctx.end(body) : {}
+      return { ok: true, json: async () => result }
+    })
+    const render = () => { ctx.cursor = 0; return hook() }
+    const first = render()
+    const a = first.start({ vehicle_id: 'fixture-vehicle' })
+    const b = first.start({ vehicle_id: 'fixture-vehicle' })
+    startGate.release()
+    const starts = await Promise.all([a, b])
+    assert.equal(ctx.starts, 1)
+    assert.equal(ctx.trackerStarts, 1)
+    assert.equal(starts[0].error, null)
+    assert.ok(starts[1].error)
+    const active = render()
+    assert.equal(active.state.status, 'active')
+    const ending = active.stop()
+    const duplicate = active.stop()
+    const cancellation = active.cancel()
+    const newStart = active.start({ vehicle_id: 'fixture-vehicle' })
+    endGate.release()
+    const [done, denied, cancelled, restarted] = await Promise.all([ending, duplicate, cancellation, newStart])
+    assert.equal(ctx.trackerStops, 1)
+    assert.equal(ctx.ends.length, 1)
+    assert.equal(ctx.ends[0].cancel, undefined)
+    assert.equal(done.error, null)
+    assert.ok(denied.error)
+    assert.ok(cancelled.error)
+    assert.ok(restarted.error)
+    assert.equal(render().state.status, 'idle')
+    const second = render()
+    assert.equal((await second.start({ vehicle_id: 'fixture-vehicle' })).error, null)
+    const again = render()
+    const cancelling = again.cancel()
+    const conflictingStop = again.stop()
+    const conflictingCancel = again.cancel()
+    const [cancelDone, stopDenied, cancelDenied] = await Promise.all([cancelling, conflictingStop, conflictingCancel])
+    assert.equal(cancelDone.error, null)
+    assert.ok(stopDenied.error)
+    assert.ok(cancelDenied.error)
+    assert.equal(ctx.ends.length, 2)
+    assert.equal(ctx.ends[1].cancel, true)
+    assert.equal(ctx.trackerStops, 2)
+    assert.equal(render().state.status, 'idle')
+  })
+}
+
+
+test('the action gate releases after a failed action, and refuses reentrant admission', async () => {
+  const gate = new TripActionGate()
+  await assert.rejects(gate.run(async () => {
+    assert.equal(gate.busy, true)
+    assert.equal(await gate.run(async () => 'unexpected', 'busy'), 'busy')
+    throw new Error('fixture transport failure')
+  }, 'busy'), /fixture transport failure/)
+  assert.equal(gate.busy, false)
+  assert.equal(await gate.run(async () => 'retry', 'busy'), 'retry')
 })
