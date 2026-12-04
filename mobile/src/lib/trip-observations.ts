@@ -157,6 +157,8 @@ export class TripUploads {
   private sendingReceipt: Promise<void> | null = null
   private sendingEvents: Promise<boolean> | null = null
   private closed = false
+  private cancelled = false
+  private finishing: Promise<boolean> | null = null
   private readonly sendReceipt: (receipt: CoverageReceipt) => Promise<unknown>
   private readonly sendBatch: () => Promise<boolean>
   private readonly queueSize: () => number
@@ -169,36 +171,64 @@ export class TripUploads {
   }
 
   observe(tick: ObservationTick): void {
-    if (this.closed || this.sendingReceipt || tick.coverage.observed_seconds - this.lastAttemptSeconds < 60) return
+    if (!this.closed) this.sendCoverage(tick)
+  }
+
+  private sendCoverage(tick: ObservationTick): void {
+    if (this.cancelled || this.sendingReceipt || tick.coverage.observed_seconds - this.lastAttemptSeconds < 60) return
     this.lastAttemptSeconds = tick.coverage.observed_seconds
-    this.sendingReceipt = this.sendReceipt({ ...tick.coverage, distance_m: tick.observed_distance_m })
+    // Also absorb a synchronous transport failure, not just a rejected promise.
+    this.sendingReceipt = (async () => this.sendReceipt({ ...tick.coverage, distance_m: tick.observed_distance_m }))()
       .then(() => undefined, () => undefined)
       .finally(() => { this.sendingReceipt = null })
+  }
+
+  private async sendEvents(): Promise<boolean> {
+    try {
+      return await this.sendBatch()
+    } catch {
+      return false
+    }
   }
 
   flush(): Promise<boolean> {
     if (this.closed) return Promise.resolve(false)
     if (!this.sendingEvents) {
-      this.sendingEvents = this.sendBatch().catch(() => false)
+      this.sendingEvents = this.sendEvents()
         .finally(() => { this.sendingEvents = null })
     }
     return this.sendingEvents
   }
 
-  async finish(tick: ObservationTick): Promise<boolean> {
-    await this.sendingReceipt
-    this.observe(tick)
+  finish(tick: ObservationTick): Promise<boolean> {
+    if (this.cancelled) return Promise.resolve(false)
+    if (this.finishing) return this.finishing
+    // Close admission before any await: there is only one final drain.
     this.closed = true
+    this.finishing = this.finishOnce(tick)
+    return this.finishing
+  }
+
+  private async finishOnce(tick: ObservationTick): Promise<boolean> {
+    const pendingEvents = this.sendingEvents
     await this.sendingReceipt
-    if (this.sendingEvents && !(await this.sendingEvents)) return false
-    while (this.queueSize() > 0) {
-      if (!(await this.sendBatch().catch(() => false))) return false
+    if (this.cancelled) return false
+    this.sendCoverage(tick)
+    await this.sendingReceipt
+    if (pendingEvents && !(await pendingEvents)) return false
+    while (!this.cancelled) {
+      const before = this.queueSize()
+      if (before === 0) return true
+      if (!(await this.sendEvents())) return false
+      // A transport reporting success without draining anything must not spin.
+      if (this.queueSize() >= before) return false
     }
-    return true
+    return false
   }
 
   async cancel(): Promise<void> {
     this.closed = true
-    await Promise.all([this.sendingReceipt, this.sendingEvents])
+    this.cancelled = true
+    await Promise.all([this.sendingReceipt, this.sendingEvents, this.finishing])
   }
 }

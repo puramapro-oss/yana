@@ -151,3 +151,101 @@ for (const mobile of [false, true]) {
     }
   })
 }
+
+
+const finalTick = { distance_m: 1200, observed_distance_m: 1000, coverage: { accepted_fixes: 121, observed_seconds: 120 } }
+
+test('concurrent finalisations share one event drain, and flush is closed immediately', async () => {
+  let release, calls = 0, queued = 1
+  const gate = new Promise(resolve => { release = resolve })
+  const uploads = new TripUploads(async () => {}, async () => {
+    calls++
+    await gate
+    queued = 0
+    return true
+  }, () => queued)
+  const a = uploads.finish(finalTick)
+  const b = uploads.finish(finalTick)
+  const lateFlush = uploads.flush()
+  await new Promise(resolve => setImmediate(resolve))
+  release()
+  const results = await Promise.all([a, b, lateFlush])
+  assert.deepEqual(results, [true, true, false])
+  assert.equal(calls, 1)
+})
+
+test('cancel while finalisation waits for a receipt never starts another send', async () => {
+  let release, receipts = 0, batches = 0
+  const gate = new Promise(resolve => { release = resolve })
+  const uploads = new TripUploads(async () => { receipts++; await gate }, async () => {
+    batches++
+    return true
+  }, () => batches === 0 ? 1 : 0)
+  uploads.observe({ ...finalTick, coverage: { accepted_fixes: 61, observed_seconds: 60 } })
+  const finish = uploads.finish(finalTick)
+  const cancel = uploads.cancel()
+  release()
+  assert.equal(await finish, false)
+  await cancel
+  assert.equal(receipts, 1)
+  assert.equal(batches, 0)
+})
+
+test('finalisation stops if an acknowledged batch makes no queue progress', async () => {
+  let calls = 0
+  const uploads = new TripUploads(async () => {}, async () => ++calls < 4, () => 1)
+  assert.equal(await uploads.finish(finalTick), false)
+  assert.equal(calls, 1)
+})
+
+test('a synchronously failing transport cannot throw out of observe or flush', async () => {
+  const uploads = new TripUploads(() => { throw Error('receipt offline') },
+    () => { throw Error('events offline') }, () => 1)
+  assert.doesNotThrow(() => uploads.observe(finalTick))
+  assert.equal(await uploads.flush(), false)
+  assert.equal(await uploads.finish(finalTick), false)
+})
+
+
+test('cancel waits for the final batch already in flight and prevents subsequent batches', async () => {
+  let release, entered, calls = 0, queued = 2
+  const gate = new Promise(resolve => { release = resolve })
+  const started = new Promise(resolve => { entered = resolve })
+  const uploads = new TripUploads(async () => {}, async () => {
+    calls++
+    entered()
+    await gate
+    queued--
+    return true
+  }, () => queued)
+  const finish = uploads.finish(finalTick)
+  await started
+  let cancelled = false
+  const cancel = uploads.cancel().then(() => { cancelled = true })
+  await new Promise(resolve => setImmediate(resolve))
+  const early = cancelled
+  release()
+  assert.equal(await finish, false)
+  await cancel
+  assert.equal(early, false)
+  assert.equal(calls, 1)
+  assert.equal(queued, 1)
+  assert.equal(await uploads.finish(finalTick), false)
+})
+
+test('a failed in-flight flush remains a failure even if it settles during final coverage', async () => {
+  let releaseReceipt, releaseBatch, calls = 0
+  const receipt = new Promise(resolve => { releaseReceipt = resolve })
+  const batch = new Promise(resolve => { releaseBatch = resolve })
+  const uploads = new TripUploads(async () => { await receipt }, async () => {
+    calls++
+    return calls === 1 ? batch : false
+  }, () => 1)
+  const flush = uploads.flush()
+  const finish = uploads.finish(finalTick)
+  releaseBatch(false)
+  assert.equal(await flush, false)
+  releaseReceipt()
+  assert.equal(await finish, false)
+  assert.equal(calls, 1)
+})
