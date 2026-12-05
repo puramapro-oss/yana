@@ -197,7 +197,7 @@ export function useTrip() {
     }
   }, { score: null, error: TRIP_ACTION_BUSY }), [state.trip_id, stopFlushTimer])
 
-  const cancel = useCallback(async (): Promise<{ error: string | null }> => actionGateRef.current.run(async () => {
+  const cancel = useCallback(async (): Promise<{ error: string | null }> => actionGateRef.current.run<{ error: string | null }>(async () => {
     const tracker = trackerRef.current
     const tripId = state.trip_id
     tracker?.stop()
